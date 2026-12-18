@@ -131,7 +131,7 @@ def augment(data, sigma=0.05):
 
 class GraphDataset(Dataset):
     """Build the selected graphs once from complete AlephPDB annotation pickles."""
-    def __init__(self, data_path, selection_path, representation, n_features, augmentation, aug_mode="all", inference=False, dist_threshold=10.0):
+    def __init__(self, data_path, selection_path, representation, n_features, augmentation, aug_mode="all", dist_threshold=10.0):
         super().__init__()
         self.data_path = Path(data_path)
         if not self.data_path.is_dir():
@@ -142,7 +142,6 @@ class GraphDataset(Dataset):
         missing = set(self.missing)
         self.augmentation = augmentation
         self.aug_mode = aug_mode
-        self.inference = inference
 
         self.graphs = []
         self.data = []
@@ -153,8 +152,6 @@ class GraphDataset(Dataset):
             if (name, fam) in missing:
                 continue
             path = self.data_path / fam / f"{name}.ent.pkl"
-            if self.inference:
-                name = f"{name}_inference"
             graph = build_graph(path, name, fam, dist_threshold, representation=representation, n_features=n_features)
             graph.validate(raise_on_error=True)
             if graph.num_nodes == 0:
@@ -202,7 +199,7 @@ def fit_feature_scaling(training_graphs):
         mean = values.mean(dim=0)
         median = values.median(dim=0).values
         std = values.std(dim=0, unbiased=False)
-        q75, q25 = torch.quantile(values, torch.tensor([0.75, 0.25], dtype=values.dtype), dim=0)
+        q75, q25 = torch.from_numpy(np.quantile(values.cpu().numpy(), [0.75, 0.25], axis=0)).to(values.dtype)
         iqr_range = q75 - q25
         std[std < 1e-8] = 1.0
         iqr_range[iqr_range < 1e-8] = 1.0
@@ -583,11 +580,12 @@ def main():
     # Data handling
     parser = argparse.ArgumentParser(description="Train CV or SSE graphs from ALEPH annotations")
     parser.add_argument("--annotations", type=Path, required=True, help="Annotation folder containing family/SID.ent.pkl")
-    parser.add_argument("--dataset", choices=("scope95_full", "scope95_small", "scope95_toy"), default="scope95_small")
+    parser.add_argument("--dataset", choices=("scope95_full", "scope95_small", "scope95_toy", "circular_permutations"), default="scope95_small")
     parser.add_argument("--output", type=Path, default=Path("training_output"))
     # Graph selection
     parser.add_argument("--representation", choices=("cv", "sse"), default="sse")
     parser.add_argument("--n-features", type=int, default=4)
+    # add dist_threshold
     # Model type and size
     parser.add_argument("--model", choices=("aleph", "dicey"), default="aleph")
     parser.add_argument("--operator", choices=("gatv2", "gine", "pna"), default="gine")
@@ -612,16 +610,15 @@ def main():
     parser.add_argument("--seed", type=int, default=17)
 
     # Inference mode
-    parser.add_argument("--inference", type=Path, default=None)
-    parser.add_argument("--inference-dataset", choices="circular_permutations", default="circular_permutations")
+    parser.add_argument("--inference", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--inference-model", type=Path, default=None)
 
     args = parser.parse_args()
 
     if args.inference:
         saved = json.loads((args.inference_model / "results.json").read_text())["args"]
-        for key in ("representation", "n_features", "model", "operator", "heads_dim",
-                    "num_layers", "hidden_dim", "embedding_dim", "dropout"):
+        for key in ("representation", "n_features", "model", "operator", "heads_dim", "num_layers",
+                    "hidden_dim", "embedding_dim", "dropout", "scale", "outliers", "seed"):
             setattr(args, key, saved[key])
 
 
@@ -632,35 +629,34 @@ def main():
     torch.set_num_threads(1)
 
     # Load directories
-    project_dir = Path(__file__).resolve().parent
-    split_dir = project_dir / "datasets" / args.dataset
-    if args.output.resolve() in (project_dir, split_dir, args.annotations.resolve()):
-        raise ValueError("Use a separate output folder to preserve the input annotations and SID lists")
-    split_names = ("train_sid", "val_unseen_sid", "test_unseen_sid")
-    print(f"Dataset: {args.dataset}; selections: {split_dir}", flush=True)
-    args.output.mkdir(parents=True, exist_ok=True)
     if args.inference:
         project_dir = Path(__file__).resolve().parent
-        inference_dir = project_dir / "datasets" / args.inference_dataset
-        print(f"Dataset: {args.inference_dataset}; selections: {inference_dir}", flush=True)
+        inference_dir = project_dir / "datasets" / args.dataset
+        if args.output.resolve() in (project_dir, inference_dir, args.annotations.resolve()):
+            raise ValueError("Use a separate output folder to preserve the input annotations and SID lists")
+        split_names = ("inference_sid")
+        print(f"Dataset: {args.dataset}; selections: {inference_dir}", flush=True)
+        args.output.mkdir(parents=True, exist_ok=True)
+    else:
+        project_dir = Path(__file__).resolve().parent
+        split_dir = project_dir / "datasets" / args.dataset
+        if args.output.resolve() in (project_dir, split_dir, args.annotations.resolve()):
+            raise ValueError("Use a separate output folder to preserve the input annotations and SID lists")
+        split_names = ("train_sid", "val_unseen_sid", "test_unseen_sid")
+        print(f"Dataset: {args.dataset}; selections: {split_dir}", flush=True)
+        args.output.mkdir(parents=True, exist_ok=True)
+
 
     # Load data splits
     datasets = {}
     if args.inference:
         dataset = GraphDataset(args.annotations, inference_dir / "inference_sid.txt",
                                representation=args.representation, n_features=args.n_features,
-                               augmentation=False, inference=True)
+                               augmentation=False)
         datasets["inference_sid"] = dataset
-        for i, name in enumerate(split_names):
-            dataset = GraphDataset(args.annotations, split_dir / f"{name}.txt",
-                                   representation=args.representation, n_features=args.n_features,
-                                   augmentation=False)
-            datasets[name] = dataset
-            if not len(dataset):
-                raise ValueError(f"No usable graphs in {name}")
     else:
         for i, name in enumerate(split_names):
-            augmentation = args.augmentation if i == 0 else False # Apply augmentation only on training data
+            augmentation = args.augmentation if i == "train_sid" else False # Apply augmentation only on training data when training
             dataset = GraphDataset(args.annotations, split_dir / f"{name}.txt",
                                    representation=args.representation, n_features=args.n_features,
                                    augmentation=augmentation, aug_mode=args.aug_mode)
@@ -679,16 +675,20 @@ def main():
             dataset.data = [scale_graph(graph, statistics, outliers=args.outliers) for graph in dataset.data]
 
     # Create dataloaders
-    train_loader = DataLoader(datasets["train_sid"], batch_sampler=FamilyBatchSampler(datasets["train_sid"],
-                                                                                      num_per_family=args.domains_per_family,
-                                                                                      other_families=args.families_to_compare))
-    val_loader = DataLoader(datasets["val_unseen_sid"], batch_size=64, shuffle=False)
-    test_loader = DataLoader(datasets["test_unseen_sid"], batch_size=64, shuffle=False)
+    if args.inference:
+        pass
+    else:
+        train_loader = DataLoader(datasets["train_sid"], batch_sampler=FamilyBatchSampler(datasets["train_sid"],
+                                                                                          num_per_family=args.domains_per_family,
+                                                                                          other_families=args.families_to_compare))
+        val_loader = DataLoader(datasets["val_unseen_sid"], batch_size=64, shuffle=False)
+        test_loader = DataLoader(datasets["test_unseen_sid"], batch_size=64, shuffle=False)
     gallery = [graph for dataset in datasets.values() for graph in dataset]
     gallery_loader = DataLoader(gallery, batch_size=32, shuffle=False)
 
     # Load model
     deg = None
+    shape_example = "inference_sid" if args.inference else "train_sid"
     if args.operator == "pna":
         if args.inference:
             deg = torch.load(args.inference_model / "pna_degree_histogram.pt")
@@ -697,11 +697,11 @@ def main():
             deg = PNAConv.get_degree_histogram(DataLoader(datasets["train_sid"], batch_size=64))
             torch.save(deg, args.output / "pna_degree_histogram.pt")
     if args.model == "dicey":
-        model = DiceyAlephModel(node_dim=datasets["train_sid"][0].x.shape[1], edge_dim=datasets["train_sid"][0].edge_attr.shape[1],
+        model = DiceyAlephModel(node_dim=datasets[shape_example][0].x.shape[1], edge_dim=datasets[shape_example][0].edge_attr.shape[1],
                                 heads_dim=args.heads_dim, hidden_dim=args.hidden_dim, embedding_dim=args.embedding_dim, num_layers=args.num_layers,
                                 dropout=args.dropout, operator=args.operator, deg=deg)
     else:
-        model = AlephModel(node_dim=datasets["train_sid"][0].x.shape[1], edge_dim=datasets["train_sid"][0].edge_attr.shape[1],
+        model = AlephModel(node_dim=datasets[shape_example][0].x.shape[1], edge_dim=datasets[shape_example][0].edge_attr.shape[1],
                            heads_dim=args.heads_dim, hidden_dim=args.hidden_dim, embedding_dim=args.embedding_dim, num_layers=args.num_layers,
                            dropout=args.dropout, operator=args.operator, deg=deg)
     model_params = sum(p.numel() for p in model.parameters() if p.requires_grad) # trainable params only
@@ -717,6 +717,7 @@ def main():
     with SummaryWriter(log_dir=str(log_directory)) as writer:
         configuration = {**vars(args), "device": str(device), "split_graph_counts": {name: len(dataset) for name, dataset in datasets.items()}}
         writer.add_text("Run/config", json.dumps(configuration, indent=2, default=str), 0)
+
         # Train model
         if not args.inference:
             start = time.time()
@@ -727,22 +728,33 @@ def main():
             timing["train_seconds"] = time.time() - start
         else:
             model_path = args.inference_model / "graph_embed.pth"
+
         # Test model and log results
         start = time.time()
         model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
         model.to(device)
-        test_loss = evaluate_loss(model, test_loader, criterion, device)
-        writer.add_scalar("Test Loss/best_validation_checkpoint", test_loss, args.epochs)
+        if not args.inference:
+            test_loss = evaluate_loss(model, test_loader, criterion, device)
+            writer.add_scalar("Test Loss/best_validation_checkpoint", test_loss, args.epochs)
+            (args.output / "test_loss.txt").write_text(f"{test_loss}\n")
+            print(f"Test loss for the best validation checkpoint: {test_loss:.4f}")
+
+        # Embeddings and performance
         embeddings, rows = embed_graphs(model, gallery_loader, device)
-        results = {"args": vars(args), "model_parameters": model_params,
-                    **{name: {"family_sensitivity": family_sensitivity(embeddings, rows, {graph.name for graph in datasets[name]})}
-                                                                                        for name in ("val_unseen_sid", "test_unseen_sid")}}
-        timing["test_seconds"] = time.time() - start
-        writer.add_scalar("Test/family_sensitivity", results["test_unseen_sid"]["family_sensitivity"], args.epochs)
-        (args.output / "test_loss.txt").write_text(f"{test_loss}\n")
-        print(f"Test loss for the best validation checkpoint: {test_loss:.4f}")
         if args.inference:
-            results["inference_results"] = cp_metric(embeddings, rows)
+            torch.save({"embeddings": embeddings, "rows": rows}, args.output / "embeddings.pt")
+            print(f"Saved {len(embeddings)} embeddings")
+            results = {"args": vars(args), "model_parameters": model_params,
+                       "inference_sid": {"family_sensitivity": family_sensitivity(embeddings, rows,
+                                                                                  {graph.name for graph in
+                                                                                   datasets["inference_sid"]})}}
+        else:
+            results = {"args": vars(args), "model_parameters": model_params,
+                        **{name: {"family_sensitivity": family_sensitivity(embeddings, rows, {graph.name for graph in datasets[name]})}
+                                                                                            for name in ("val_unseen_sid", "test_unseen_sid")}}
+            writer.add_scalar("Test/family_sensitivity", results["test_unseen_sid"]["family_sensitivity"], args.epochs)
+
+        timing["test_seconds"] = time.time() - start
         timing["total_seconds"] = time.time() - script_start_time
         results["timing"] = timing
         (args.output / "results.json").write_text(json.dumps(results, indent=2, default=str) + "\n")
