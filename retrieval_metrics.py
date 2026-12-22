@@ -6,6 +6,7 @@ import torch.nn.functional as F
 def _index(rows):
     return {name: i for i, (name, _) in enumerate(rows)}
 
+
 @torch.no_grad()
 def embed_graphs(model, loader, device):
     model.eval()
@@ -15,9 +16,11 @@ def embed_graphs(model, loader, device):
         embeddings.append(model(data.to(device)).cpu())
     return torch.cat(embeddings), rows
 
+
 def load_embeddings(path):
     dataset = torch.load(path, weights_only=False)
     return dataset["embeddings"], dataset["rows"]
+
 
 @torch.no_grad()
 def family_sensitivity(embeddings, rows, query_names, query_embeddings=None):
@@ -54,14 +57,13 @@ def paired_cosine(embeddings, rows, mod_embeddings, mod_rows):
 
 
 def pairs_in_top_n(embeddings, rows, mod_embeddings, mod_rows, n=10):
-    """How many modified twins rank in the original embedding top-n neighbours in the database."""
+    """How often the original ranks in the modified embedding's top-n over the database."""
     idx = _index(rows)
-    names, sims = paired_cosine(embeddings, rows, mod_embeddings, mod_rows)
+    pairs = [(idx[name], j) for j, (name, _) in enumerate(mod_rows) if name in idx]
     hits = 0
-    for name, s in zip(names, sims):
-        i = idx[name]
-        db = embeddings @ embeddings[i]
-        db[i] = -float("inf") # drop the self-hit
+    for i, j in pairs:
+        s = mod_embeddings[j] @ embeddings[i]
+        db = embeddings @ mod_embeddings[j]
         hits += int((db > s).sum().item() < n)
     return hits, len(names)
 
@@ -96,5 +98,3 @@ if __name__ == "__main__":
     res1, res2 = substituted_sensitivity(dataset[0], dataset[1], circperm[0], circperm[1])
     print(f"Family sensitivity on original queries: {res1:.4f}")
     print(f"Family sensitivity on modified queries: {res2:.4f}")
-
-    #print(family_sensitivity(circperm[0], circperm[1], [name for name, _ in circperm[1]]))

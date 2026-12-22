@@ -147,7 +147,8 @@ class GraphDataset(Dataset):
         self.data = []
         self.graph_by_fam = {}
         self.excluded = []
-        print(f"Reading annotations for {selection_path}", flush=True)
+        print(f"Annotations folder: {self.data_path.resolve()}", flush=True)
+        print(f"Reading annotations for {selection_path}", flush=True)        
         for name, fam in rows:
             if (name, fam) in missing:
                 continue
@@ -760,6 +761,6 @@ def main():
         (args.output / "results.json").write_text(json.dumps(results, indent=2, default=str) + "\n")
 
 
-
+# copiar embeddings, solve extensions thing
 if __name__ == "__main__":
     main()
