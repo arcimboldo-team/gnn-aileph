@@ -19,7 +19,7 @@ from torch.utils.data import Sampler
 from torch_geometric.loader import DataLoader
 from torch_geometric.nn import GATv2Conv, GINEConv, PNAConv, global_max_pool, global_mean_pool
 from torch.utils.tensorboard import SummaryWriter
-from retrieval_metrics import embed_graphs, family_sensitivity, cp_metric
+from retrieval_metrics import embed_graphs, family_sensitivity
 
 
 

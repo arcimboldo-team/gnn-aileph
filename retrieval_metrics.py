@@ -62,10 +62,10 @@ def pairs_in_top_n(embeddings, rows, mod_embeddings, mod_rows, n=10):
     pairs = [(idx[name], j) for j, (name, _) in enumerate(mod_rows) if name in idx]
     hits = 0
     for i, j in pairs:
-        s = mod_embeddings[j] @ embeddings[i]
         db = embeddings @ mod_embeddings[j]
+        s = db[i]
         hits += int((db > s).sum().item() < n)
-    return hits, len(names)
+    return hits, len(pairs)
 
 
 def substituted_sensitivity(embeddings, rows, mod_embeddings, mod_rows):
